@@ -98,6 +98,33 @@ router.get('/', async (req, res) => {
       });
     }
 
+    if (memoryPayments.length === 0 && stripe) {
+      try {
+        const sessions = await stripe.checkout.sessions.list({ limit: 15 });
+        const synced = (sessions.data || []).map((s, idx) => ({
+          id: s.metadata?.invoiceNumber || s.id,
+          invoiceNumber: s.metadata?.invoiceNumber || `INV-STR-${String(idx + 1).padStart(3, '0')}`,
+          customerName: s.metadata?.customerName || s.customer_details?.name || 'Stripe Customer',
+          customerEmail: s.customer_details?.email || s.customer_email || null,
+          amount: s.amount_total ? s.amount_total / 100 : 0,
+          currency: (s.currency || 'usd').toUpperCase(),
+          status: s.payment_status === 'paid' ? 'Paid' : 'Pending',
+          method: 'Stripe',
+          serviceName: s.metadata?.bookingRef ? `Booking ${s.metadata.bookingRef}` : 'Flight Booking Payment',
+          paidAt: s.payment_status === 'paid' ? new Date((s.created || Date.now() / 1000) * 1000) : null,
+          paymentLink: s.url || '',
+          transactionId: s.payment_intent || s.id,
+          createdAt: new Date((s.created || Date.now() / 1000) * 1000),
+          updatedAt: new Date(),
+        }));
+        if (synced.length > 0) {
+          memoryPayments = synced;
+        }
+      } catch (stripeErr) {
+        console.warn('⚠️ [Payments API] Stripe session sync warning:', stripeErr.message);
+      }
+    }
+
     return res.json({
       success: true,
       count: memoryPayments.length,
