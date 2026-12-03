@@ -26,12 +26,20 @@ const telnyx = Telnyx(process.env.TELNYX_API_KEY);
 router.get('/numbers', async (req, res) => {
   try {
     const response = await telnyx.phoneNumbers.list({ 'page[size]': 25 });
-    const numbers = (response.data || []).map(n => ({
-      id: n.id,
-      number: n.phone_number,
-      type: n.phone_number_type,
-      status: n.status,
-    }));
+    const defaultNum = process.env.TELNYX_DEFAULT_FROM_NUMBER;
+    const numbers = (response.data || [])
+      .map(n => ({
+        id: n.id,
+        number: n.phone_number,
+        type: n.phone_number_type,
+        status: n.status,
+        smsEnabled: Boolean(n.messaging_profile_id),
+      }))
+      .sort((a, b) => {
+        if (a.number === defaultNum) return -1;
+        if (b.number === defaultNum) return 1;
+        return Number(b.smsEnabled) - Number(a.smsEnabled);
+      });
     res.json({ success: true, data: numbers });
   } catch (err) {
     console.warn('[Telnyx] GET /numbers fallback used (API key unauthenticated):', err.message);
@@ -438,14 +446,31 @@ router.post('/sms/send', async (req, res) => {
       return res.status(400).json({ success: false, error: 'to and text are required' });
     }
 
-    const fromNumber = from || process.env.TELNYX_DEFAULT_FROM_NUMBER;
+    let fromNumber = from || process.env.TELNYX_DEFAULT_FROM_NUMBER;
+    let msgResponse;
 
-    const msgResponse = await telnyx.messages.create({
-      from: fromNumber,
-      to,
-      text,
-      messaging_profile_id: process.env.TELNYX_MESSAGING_PROFILE_ID,
-    });
+    try {
+      msgResponse = await telnyx.messages.create({
+        from: fromNumber,
+        to,
+        text,
+        messaging_profile_id: process.env.TELNYX_MESSAGING_PROFILE_ID,
+      });
+    } catch (sendErr) {
+      const fallbackFrom = process.env.TELNYX_DEFAULT_FROM_NUMBER;
+      if (sendErr.message && sendErr.message.includes("Invalid 'from' address") && fallbackFrom && fromNumber !== fallbackFrom) {
+        console.warn(`[Telnyx] Retrying SMS with default SMS-enabled number ${fallbackFrom} (was ${fromNumber})`);
+        fromNumber = fallbackFrom;
+        msgResponse = await telnyx.messages.create({
+          from: fromNumber,
+          to,
+          text,
+          messaging_profile_id: process.env.TELNYX_MESSAGING_PROFILE_ID,
+        });
+      } else {
+        throw sendErr;
+      }
+    }
 
     const messageId = msgResponse.data?.id;
     console.log(`[Telnyx] SMS sent: ${fromNumber} → ${to} (agent: ${agentId}), id: ${messageId}`);
