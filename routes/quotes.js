@@ -12,6 +12,7 @@
 const express = require('express');
 const router = express.Router();
 const { prisma } = require('../db');
+const { sendEmail, buildFlightQuoteHtml, isEmailConfigured } = require('../services/emailService');
 
 // In-memory fallback
 let memoryQuotes = [];
@@ -241,18 +242,32 @@ router.put('/:id', async (req, res) => {
 router.post('/:id/send', async (req, res) => {
   try {
     const { id } = req.params;
-    const { channel = 'email', customerContact } = req.body;
+    const {
+      channel = 'email',
+      customerContact,
+      recipient,
+      subject,
+      message,
+      html,
+      customGreeting,
+      dealUrl,
+      quoteSnapshot,
+    } = req.body;
 
     let quote = null;
     if (prisma) {
-      quote = await prisma.quote.findFirst({
-        where: { OR: [{ id }, { quoteId: id }] }
-      });
-      if (quote) {
-        quote = await prisma.quote.update({
-          where: { id: quote.id },
-          data: { status: 'Sent', updatedAt: new Date() }
+      try {
+        quote = await prisma.quote.findFirst({
+          where: { OR: [{ id }, { quoteId: id }] }
         });
+        if (quote) {
+          quote = await prisma.quote.update({
+            where: { id: quote.id },
+            data: { status: 'Sent', updatedAt: new Date() }
+          });
+        }
+      } catch (dbErr) {
+        console.warn('[Quotes API] DB update warning:', dbErr.message);
       }
     }
 
@@ -260,6 +275,45 @@ router.post('/:id/send', async (req, res) => {
     if (idx !== -1) {
       memoryQuotes[idx].status = 'Sent';
       quote = quote || memoryQuotes[idx];
+    }
+
+    const activeQuote = quote || quoteSnapshot || {};
+    const targetEmail = recipient || customerContact || activeQuote.customerEmail;
+    let emailResult = null;
+
+    if (channel === 'email' && targetEmail) {
+      if (!isEmailConfigured()) {
+        return res.status(503).json({
+          success: false,
+          error: 'Email SMTP/API is not configured on the server.',
+        });
+      }
+      const quoteRef = activeQuote.quoteId || activeQuote.id || id;
+      const origin = activeQuote.origin || 'JFK';
+      const destination = activeQuote.destination || 'LHR';
+      const totalPrice = activeQuote.totalPrice || activeQuote.primaryCustomerPrice || 0;
+      const finalHtml = html || buildFlightQuoteHtml({
+        quoteId: quoteRef,
+        customerName: activeQuote.customerName || 'Valued Traveler',
+        origin,
+        destination,
+        airline: activeQuote.airline || 'Airline',
+        flightNumber: activeQuote.flightNumber || '',
+        cabinClass: activeQuote.cabinClass || 'Economy',
+        departureDate: activeQuote.departureDate || '',
+        totalPrice,
+        currency: 'USD',
+        agentName: activeQuote.agentName || 'Wow My Flight Concierge',
+        customGreeting,
+        dealUrl,
+      });
+
+      emailResult = await sendEmail({
+        to: targetEmail,
+        subject: subject || `Wow My Flight Quote — ${origin} → ${destination} — $${Number(totalPrice).toLocaleString()}`,
+        text: message || `Dear ${activeQuote.customerName || 'Valued Traveler'},\n\nYour flight quotation (${quoteRef}) for ${origin} → ${destination} ($${totalPrice} USD) is ready.\n\nView Deal: ${dealUrl || ''}`,
+        html: finalHtml,
+      });
     }
 
     const io = req.app.get('io');
@@ -270,6 +324,7 @@ router.post('/:id/send', async (req, res) => {
     return res.json({
       success: true,
       message: `Quote proposal sent to customer via ${channel.toUpperCase()}`,
+      emailSent: Boolean(emailResult),
       data: quote || { id, status: 'Sent' }
     });
   } catch (err) {
